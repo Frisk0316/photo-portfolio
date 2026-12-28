@@ -11,7 +11,11 @@ import { safeError } from '../utils/safeError.js';
 
 const router = Router();
 
-const ALBUM_PATTERN = /^(\d{4})(\d{2})(\d{2})\s*-\s*(.+)$/;
+// Must stay in sync with uploader/scanner.js's parseAlbumFolder/slugify —
+// both tools write into the same albums table, and a divergent slug format
+// here would let the same folder produce two different album rows (one from
+// each tool) instead of being recognized as the same album.
+const ALBUM_PATTERN = /^(\d{4})(\d{2})(\d{2})(?:\s*-\s*(.+))?$/;
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg']);
 
 function routeError(err) {
@@ -32,7 +36,7 @@ async function autoTranslate(text) {
 }
 
 function slugify(text) {
-  return text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/[\s_]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  return text.toLowerCase().replace(/[\s_]+/g, '-').replace(/[^\w一-鿿-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
 }
 
 function parseAlbumFolder(folderName) {
@@ -42,7 +46,11 @@ function parseAlbumFolder(folderName) {
   const dateStr = `${year}-${month}-${day}`;
   const date = new Date(dateStr);
   if (Number.isNaN(date.getTime())) return null;
-  return { date: dateStr, title: title.trim(), slug: slugify(title.trim()) };
+  const dateKey = `${year}${month}${day}`;
+  const rawTitle = (title || '').trim();
+  const effectiveTitle = rawTitle || dateKey;
+  const slug = rawTitle ? `${dateKey}-${slugify(rawTitle)}` : dateKey;
+  return { date: dateStr, title: effectiveTitle, slug };
 }
 
 function assertBatchEnabled() {
@@ -322,7 +330,11 @@ router.post('/execute', requireAdminMutation, async (req, res) => {
       const albumData = albumsToProcess[ai];
       send('album_start', { index: ai, total: albumsToProcess.length, title: albumData.albumTitle, photoCount: albumData.photoCount });
 
-      const existingAlbum = await pool.query('SELECT id, photo_count FROM albums WHERE slug = $1', [albumData.slug]);
+      const existingAlbum = await pool.query(
+        // Folder name first: the slug may have been edited in the admin UI.
+        'SELECT id, photo_count FROM albums WHERE folder_name = $2 OR slug = $1 ORDER BY (folder_name = $2) DESC NULLS LAST LIMIT 1',
+        [albumData.slug, albumData.folderName]
+      );
       let albumId;
       if (existingAlbum.rows.length > 0) {
         albumId = existingAlbum.rows[0].id;

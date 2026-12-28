@@ -3,7 +3,7 @@ import fs from 'fs';
 import { scanPhotosDirectory, printManifest } from './scanner.js';
 import { processImage, classifyAspectRatio } from './processor.js';
 import { uploadImageVariants } from './uploader.js';
-import { initializeSchema, findOrCreateAlbum, insertPhoto, updateAlbumStats, getExistingPhotos, closeDb } from './db.js';
+import { initializeSchema, findOrCreateAlbum, insertPhoto, updateAlbumStats, getExistingPhotos, getAlbumPhotoCounts, closeDb, AlbumDateConflictError } from './db.js';
 import { config } from './config.js';
 
 // Diagnostic: log the last photo that was started, so after a silent native
@@ -31,6 +31,7 @@ const flags = {
   dryRun: args.includes('--dry-run'),
   scanOnly: args.includes('--scan-only'),
   force: args.includes('--force'),
+  forceNewAlbum: args.includes('--force-new-album'),
   album: (() => { const idx = args.indexOf('--album'); return idx !== -1 && idx + 1 < args.length ? args[idx + 1] : null; })(),
   help: args.includes('--help') || args.includes('-h'),
 };
@@ -43,6 +44,11 @@ Photo Portfolio Uploader
   node index.js --scan-only    Scan and print manifest only
   node index.js --album "20250104 - WrestleKingdom 19"
   node index.js --force        Re-upload even if photos exist
+  node index.js --force-new-album
+                                Allow creating a new album even when an
+                                existing album shares the same date
+                                (otherwise treated as a possible rename —
+                                see rename-album.js)
 `);
   process.exit(0);
 }
@@ -127,7 +133,23 @@ async function processWithConcurrency(items, concurrency, fn) {
 
 async function main() {
   console.log('Scanning photo directory...\n');
-  const manifest = await scanPhotosDirectory();
+
+  let knownPhotoCounts = null;
+  if (!flags.dryRun && !flags.scanOnly) {
+    console.log('Initializing database schema...');
+    await initializeSchema();
+    console.log('Done.\n');
+    knownPhotoCounts = await getAlbumPhotoCounts();
+  } else {
+    // Read-only lookup so the preview matches what a real run would do.
+    try {
+      knownPhotoCounts = await getAlbumPhotoCounts();
+    } catch (err) {
+      console.warn(`Database unavailable (${err.message}) — preview ignores what is already uploaded.\n`);
+    }
+  }
+
+  const manifest = await scanPhotosDirectory(config.photosRootDir, { knownPhotoCounts, forceStat: flags.force });
 
   if (flags.album) {
     manifest.albums = manifest.albums.filter(a => a.folderName === flags.album || a.slug === flags.album);
@@ -140,18 +162,36 @@ async function main() {
   if (flags.dryRun) { console.log('(dry-run mode — run without --dry-run to upload)\n'); process.exit(0); }
   if (manifest.albums.length === 0) { console.log('No albums to upload.\n'); process.exit(0); }
 
-  console.log('Initializing database schema...');
-  await initializeSchema();
-  console.log('Done.\n');
-
   const progress = new ProgressTracker(manifest.albums.length, manifest.totalPhotos);
 
   for (const album of manifest.albums) {
     progress.albumStart(album.folderName, album.photoCount);
-    const { id: albumId, existed, existingCount } = await findOrCreateAlbum({
-      title: album.title, slug: album.slug, date: album.date,
-      folderName: album.folderName, sortOrder: manifest.albums.indexOf(album),
-    });
+
+    if (album.alreadySynced && !flags.force) {
+      console.log(`  (all ${album.photoCount} photos already synced — skipping)`);
+      for (const photo of album.photos) progress.photoComplete(photo.fileName, 'skipped');
+      continue;
+    }
+
+    let albumId, existed, existingCount;
+    try {
+      ({ id: albumId, existed, existingCount } = await findOrCreateAlbum({
+        title: album.title, slug: album.slug, date: album.date,
+        folderName: album.folderName, sortOrder: manifest.albums.indexOf(album),
+        allowDateConflict: flags.forceNewAlbum,
+      }));
+    } catch (err) {
+      if (err instanceof AlbumDateConflictError) {
+        console.log(`  ✗ Skipped "${album.folderName}" — an existing album shares the same date:`);
+        for (const c of err.conflicts) console.log(`      "${c.folder_name}" (slug: ${c.slug})`);
+        console.log(`    If this folder was renamed from that album, run:`);
+        console.log(`      node rename-album.js "${err.conflicts[0].folder_name}" "${album.folderName}"`);
+        console.log(`    If it's genuinely a different album shot the same day, re-run with --force-new-album.`);
+        progress.addError(album.folderName, '(album)', err);
+        continue;
+      }
+      throw err;
+    }
     if (existed) console.log(`  (album exists, ${existingCount} photos in DB)`);
     const existingPhotos = existed ? await getExistingPhotos(albumId) : new Set();
 

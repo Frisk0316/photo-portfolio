@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { config } from './config.js';
+import { normalizeFolderName } from './scanner.js';
 
 async function autoTranslate(text) {
   try {
@@ -17,6 +18,14 @@ let pool = null;
 function getPool() {
   if (!pool) pool = new Pool({ connectionString: config.databaseUrl });
   return pool;
+}
+
+export class AlbumDateConflictError extends Error {
+  constructor(conflicts) {
+    super(`Existing album(s) with the same date but a different folder name: ${conflicts.map(c => c.folder_name).join(', ')}`);
+    this.name = 'AlbumDateConflictError';
+    this.conflicts = conflicts;
+  }
 }
 
 export async function initializeSchema() {
@@ -50,10 +59,33 @@ export async function initializeSchema() {
   `);
 }
 
+export async function findAlbumsBySameDate(date, excludeSlug) {
+  const db = getPool();
+  const result = await db.query('SELECT id, slug, title, folder_name FROM albums WHERE shot_date = $1 AND slug <> $2', [date, excludeSlug]);
+  return result.rows;
+}
+
+// Match by folder name first: the slug may have been edited in the admin UI, in
+// which case the slug derived from the folder name no longer finds the album.
+export async function findExistingAlbum({ slug, folderName }) {
+  const db = getPool();
+  const { rows } = await db.query('SELECT id, slug, folder_name, photo_count FROM albums');
+  const wanted = normalizeFolderName(folderName);
+  return (wanted && rows.find(r => normalizeFolderName(r.folder_name) === wanted))
+    || rows.find(r => r.slug === slug)
+    || null;
+}
+
 export async function findOrCreateAlbum(albumData) {
   const db = getPool();
-  const existing = await db.query('SELECT id, photo_count FROM albums WHERE slug = $1', [albumData.slug]);
-  if (existing.rows.length > 0) return { id: existing.rows[0].id, existed: true, existingCount: existing.rows[0].photo_count };
+  const existing = await findExistingAlbum(albumData);
+  if (existing) return { id: existing.id, existed: true, existingCount: existing.photo_count };
+
+  if (!albumData.allowDateConflict) {
+    const conflicts = await findAlbumsBySameDate(albumData.date, albumData.slug);
+    if (conflicts.length > 0) throw new AlbumDateConflictError(conflicts);
+  }
+
   const titleEn = await autoTranslate(albumData.title);
   const result = await db.query(
     `INSERT INTO albums (title, slug, shot_date, folder_name, sort_order, title_en) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
@@ -94,6 +126,39 @@ export async function getExistingPhotos(albumId) {
   const db = getPool();
   const result = await db.query('SELECT file_name FROM photos WHERE album_id = $1', [albumId]);
   return new Set(result.rows.map(r => r.file_name));
+}
+
+// Cheap lookup used to skip a full re-scan of albums that are already fully uploaded.
+export async function getAlbumPhotoCounts() {
+  const db = getPool();
+  const { rows } = await db.query('SELECT slug, folder_name, photo_count FROM albums');
+  return {
+    byFolder: new Map(rows.filter(r => r.folder_name).map(r => [normalizeFolderName(r.folder_name), r.photo_count])),
+    bySlug: new Map(rows.map(r => [r.slug, r.photo_count])),
+  };
+}
+
+export async function findAlbumByFolderName(folderName) {
+  const db = getPool();
+  const result = await db.query('SELECT id, slug, title, folder_name, shot_date FROM albums WHERE folder_name = $1', [folderName]);
+  return result.rows[0] || null;
+}
+
+export async function findAlbumBySlug(slug) {
+  const db = getPool();
+  const result = await db.query('SELECT id, slug, title, folder_name, shot_date FROM albums WHERE slug = $1', [slug]);
+  return result.rows[0] || null;
+}
+
+// Metadata-only rename: repoints an existing album row at a renamed local folder
+// without touching photos or R2 objects (their stored urls/keys keep working
+// regardless of what the album's slug/title/folder_name are updated to).
+export async function renameAlbumIdentity({ id, title, slug, folderName, date }) {
+  const db = getPool();
+  await db.query(
+    'UPDATE albums SET title = $1, slug = $2, folder_name = $3, shot_date = $4, updated_at = NOW() WHERE id = $5',
+    [title, slug, folderName, date, id]
+  );
 }
 
 export async function closeDb() {
