@@ -4,10 +4,10 @@ import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
-import { scanPhotosDirectory, parseAlbumFolder } from './scanner.js';
+import { scanPhotosDirectory, parseAlbumFolder, isSkippedAlbum } from './scanner.js';
 import { processImage, classifyAspectRatio } from './processor.js';
 import { uploadImageVariants } from './uploader.js';
-import { initializeSchema, findOrCreateAlbum, insertPhoto, updateAlbumStats, getExistingPhotos, closeDb } from './db.js';
+import { initializeSchema, findOrCreateAlbum, insertPhoto, updateAlbumStats, getExistingPhotos, getAlbumPhotoCounts, closeDb, AlbumDateConflictError } from './db.js';
 import { config } from './config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -111,7 +111,9 @@ async function listAlbumFolders(rootDir) {
 
   if (childAlbumFolders.length === 0) {
     const parsedRoot = parseAlbumFolder(rootFolderName);
-    if (parsedRoot) {
+    if (parsedRoot && isSkippedAlbum(rootFolderName)) {
+      skippedFolders.push({ name: rootFolderName, path: sourceDir, reason: 'Listed in SKIP_ALBUMS' });
+    } else if (parsedRoot) {
       folders.push(albumFolderOption(path.dirname(sourceDir), rootFolderName, sourceDir, parsedRoot));
     }
     return { folders, skippedFolders, errors };
@@ -121,7 +123,9 @@ async function listAlbumFolders(rootDir) {
   for (const folder of sortedChildren) {
     const folderPath = path.join(sourceDir, folder.name);
     const parsed = parseAlbumFolder(folder.name);
-    if (parsed) {
+    if (parsed && isSkippedAlbum(folder.name)) {
+      skippedFolders.push({ name: folder.name, path: folderPath, reason: 'Listed in SKIP_ALBUMS' });
+    } else if (parsed) {
       folders.push(albumFolderOption(sourceDir, folder.name, folderPath, parsed));
     } else {
       skippedFolders.push({
@@ -269,9 +273,13 @@ app.post('/api/scan', async (req, res) => {
     const albumPaths = selectedAlbumPaths(req.body);
     const dirs = albumPaths.length > 0 ? albumPaths : requestDirs(req.body);
 
+    const knownPhotoCounts = await getAlbumPhotoCounts().catch(err => {
+      console.warn('[uploader/scan] database unavailable:', err.message);
+      return null;
+    });
     const allAlbums = [], allSkipped = [], allErrors = [];
     for (const dir of dirs) {
-      const m = await scanPhotosDirectory(dir);
+      const m = await scanPhotosDirectory(dir, { knownPhotoCounts, forceStat: true, rootIsAlbum: albumPaths.length > 0 });
       allAlbums.push(...m.albums);
       allSkipped.push(...m.skippedFolders);
       allErrors.push(...m.errors);
@@ -294,7 +302,7 @@ app.post('/api/scan', async (req, res) => {
 
 // Upload with SSE
 app.post('/api/upload', async (req, res) => {
-  const { albums: selectedSlugs, force } = req.body;
+  const { albums: selectedSlugs, force, forceNewAlbum } = req.body;
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -311,6 +319,7 @@ app.post('/api/upload', async (req, res) => {
 
   try {
     await initializeSchema();
+    const knownPhotoCounts = await getAlbumPhotoCounts();
     const albumPaths = selectedAlbumPaths(req.body);
     const dirs = albumPaths.length > 0 ? albumPaths : requestDirs(req.body);
     console.log('[upload] dirs:', dirs);
@@ -319,7 +328,7 @@ app.post('/api/upload', async (req, res) => {
 
     const allAlbums = [];
     for (const dir of dirs) {
-      const m = await scanPhotosDirectory(dir);
+      const m = await scanPhotosDirectory(dir, { knownPhotoCounts, forceStat: force, rootIsAlbum: albumPaths.length > 0 });
       allAlbums.push(...m.albums);
     }
     // Deduplicate by album folder path when possible, then by slug.
@@ -333,9 +342,11 @@ app.post('/api/upload', async (req, res) => {
 
     console.log('[upload] scanned albums:', scannedAlbums.map(a => a.slug));
     const selectedPathSet = albumPaths.length > 0 ? new Set(albumPaths.map(pathKey)) : null;
+    // A selected container folder expands into the albums directly inside it.
+    const isSelectedPath = p => selectedPathSet.has(pathKey(p)) || selectedPathSet.has(pathKey(path.dirname(p)));
     const selectedSlugSet = Array.isArray(selectedSlugs) ? new Set(selectedSlugs) : null;
     const albumsToUpload = selectedPathSet
-      ? scannedAlbums.filter(a => a.editedFolderPath && selectedPathSet.has(pathKey(a.editedFolderPath)))
+      ? scannedAlbums.filter(a => a.editedFolderPath && isSelectedPath(a.editedFolderPath))
       : selectedSlugSet
         ? scannedAlbums.filter(a => selectedSlugSet.has(a.slug))
         : scannedAlbums;
@@ -357,10 +368,34 @@ app.post('/api/upload', async (req, res) => {
       const album = albumsToUpload[ai];
       send('album_start', { index: ai, total: albumsToUpload.length, name: album.folderName, title: album.title, photoCount: album.photoCount });
 
-      const { id: albumId, existed, existingCount } = await findOrCreateAlbum({
-        title: album.title, slug: album.slug, date: album.date,
-        folderName: album.folderName, sortOrder: ai,
-      });
+      if (album.alreadySynced && !force) {
+        for (const photo of album.photos) {
+          globalPhoto++;
+          skipped++;
+          const elapsed = ((Date.now() - startTime) / 1000).toFixed(0);
+          send('photo', { albumIndex: ai, photoIndex: 0, global: globalPhoto, totalPhotos, fileName: photo.fileName, status: 'skipped', uploaded, skipped, failed, elapsed, eta: 0 });
+        }
+        send('album_done', { index: ai, name: album.folderName });
+        continue;
+      }
+
+      let albumId, existed, existingCount;
+      try {
+        ({ id: albumId, existed, existingCount } = await findOrCreateAlbum({
+          title: album.title, slug: album.slug, date: album.date,
+          folderName: album.folderName, sortOrder: ai,
+          allowDateConflict: !!forceNewAlbum,
+        }));
+      } catch (err) {
+        if (err instanceof AlbumDateConflictError) {
+          send('album_conflict', {
+            index: ai, name: album.folderName,
+            conflicts: err.conflicts.map(c => ({ folderName: c.folder_name, slug: c.slug })),
+          });
+          continue;
+        }
+        throw err;
+      }
 
       const existingPhotos = existed ? await getExistingPhotos(albumId) : new Set();
 
@@ -589,6 +624,10 @@ const APP_HTML = /*html*/ `<!DOCTYPE html>
         <label style="display:flex;align-items:center;gap:7px;margin:0;cursor:pointer">
           <input type="checkbox" id="forceUpload" />
           <span class="tiny muted">Force re-upload</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;margin:0;cursor:pointer">
+          <input type="checkbox" id="forceNewAlbum" />
+          <span class="tiny muted">Allow new album on same-date conflict</span>
         </label>
         <button class="btn-primary" id="uploadBtn" onclick="startUpload()">Upload selected</button>
       </div>
@@ -949,10 +988,11 @@ async function startUpload() {
 
   try {
     const force = document.getElementById('forceUpload').checked;
+    const forceNewAlbum = document.getElementById('forceNewAlbum').checked;
     const response = await apiFetch('/api/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ albumPaths: paths, force: force }),
+      body: JSON.stringify({ albumPaths: paths, force: force, forceNewAlbum: forceNewAlbum }),
     });
     if (!response.ok || !response.body) {
       const payload = await response.json().catch(function() { return {}; });
@@ -1007,6 +1047,14 @@ function handleSSE(event, data) {
 
   if (event === 'album_start') {
     appendLog('log-info', 'Album [' + (data.index + 1) + '/' + data.total + '] ' + (data.title || data.name) + ' - ' + data.photoCount + ' photos');
+    return;
+  }
+
+  if (event === 'album_conflict') {
+    const names = data.conflicts.map(function(c) { return c.folderName; }).join(', ');
+    appendLog('log-err', 'Skipped "' + data.name + '" - an existing album shares the same date (' + names + '). ' +
+      'If this folder was renamed, run rename-album.js. Otherwise check "Allow new album on same-date conflict" and retry.');
+    toast('Skipped "' + data.name + '" - same-date album conflict', true);
     return;
   }
 

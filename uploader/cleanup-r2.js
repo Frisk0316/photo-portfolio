@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 /**
  * cleanup-r2.js
- * Lists all album directories in R2 and deletes those NOT present in the database.
+ * Lists all album directories in R2 and deletes those no photo in the database uses.
+ *
+ * The directory name is the slug the album had when it was uploaded. Editing an
+ * album's slug does not move its files, so usage is read from the photos' stored
+ * keys/URLs, never from the album slug alone.
  *
  * Usage:
  *   node cleanup-r2.js            -- dry run (shows what would be deleted)
@@ -70,10 +74,21 @@ async function deleteObjects(keys) {
 async function main() {
   console.log(dryRun ? '=== DRY RUN (pass --execute to actually delete) ===\n' : '=== EXECUTE MODE ===\n');
 
-  // Get DB album slugs
-  const { rows } = await pool.query('SELECT slug FROM albums');
-  const dbSlugs = new Set(rows.map(r => r.slug));
-  console.log(`DB albums (${dbSlugs.size}): ${[...dbSlugs].join(', ')}\n`);
+  // Directories in use: every stored key/URL of every photo, plus current slugs
+  const { rows } = await pool.query(`
+    SELECT slug AS dir FROM albums
+    UNION
+    SELECT substring(ref from 'albums/([^/]+)/') FROM photos,
+      unnest(ARRAY[key_original, key_thumbnail, key_small, key_medium, key_webp,
+                   url_original, url_thumbnail, url_small, url_medium, url_webp]) AS ref
+  `);
+  const dbSlugs = new Set();
+  for (const { dir } of rows) {
+    if (!dir) continue;
+    dbSlugs.add(dir);
+    try { dbSlugs.add(decodeURIComponent(dir)); } catch { /* not URL-encoded */ }
+  }
+  console.log(`Directories in use (${dbSlugs.size}): ${[...dbSlugs].join(', ')}\n`);
 
   // Get R2 album slugs
   const r2Slugs = await listR2AlbumSlugs();

@@ -25,6 +25,27 @@ export function parseAlbumFolder(folderName) {
   };
 }
 
+// An album's slug can be edited in the admin UI, so it is not a stable identity.
+// The local folder name is: compare it ignoring whitespace, case and full-width forms.
+export function normalizeFolderName(name) {
+  return (name || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+}
+
+export function isSkippedAlbum(folderName) {
+  const wanted = normalizeFolderName(folderName);
+  return config.skipAlbums.some(name => normalizeFolderName(name) === wanted);
+}
+
+// `known` is the result of getAlbumPhotoCounts(): { byFolder, bySlug }.
+// Returns the uploaded photo count, or undefined when the album is not in the DB.
+function knownPhotoCount(known, folderName) {
+  if (!known) return undefined;
+  const byFolder = known.byFolder.get(normalizeFolderName(folderName));
+  if (byFolder !== undefined) return byFolder;
+  const parsed = parseAlbumFolder(folderName);
+  return parsed ? known.bySlug.get(parsed.slug) : undefined;
+}
+
 function slugify(text) {
   return text.toLowerCase().replace(/[\s_]+/g, '-').replace(/[^\w\u4e00-\u9fff-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
 }
@@ -65,10 +86,16 @@ async function collectImages(dir, basePath = dir, images = [], skipSet = getSkip
   return images;
 }
 
-async function scanAlbumFolder(folderName, folderPath, manifest) {
+async function scanAlbumFolder(folderName, folderPath, manifest, options = {}) {
+  const { knownPhotoCounts = null, forceStat = false } = options;
   const parsed = parseAlbumFolder(folderName);
   if (!parsed) {
     manifest.skippedFolders.push({ name: folderName, reason: 'Does not match YYYYMMDD or YYYYMMDD - Title format' });
+    return;
+  }
+
+  if (isSkippedAlbum(folderName)) {
+    manifest.skippedFolders.push({ name: folderName, reason: 'Listed in SKIP_ALBUMS' });
     return;
   }
 
@@ -85,16 +112,24 @@ async function scanAlbumFolder(folderName, folderPath, manifest) {
     return;
   }
 
-  const imagesWithSize = await Promise.all(
-    images.map(async (img) => {
-      try {
-        const stat = await fs.stat(img.absolutePath);
-        return { ...img, fileSize: stat.size };
-      } catch {
-        return { ...img, fileSize: 0 };
-      }
-    })
-  );
+  // If this album is already fully uploaded (same photo count as DB), skip the
+  // per-file fs.stat pass below — file size here is only used for reporting/logs,
+  // never persisted, so it's pure waste to re-stat thousands of old, unchanged
+  // photos on every run.
+  const alreadySynced = !forceStat && knownPhotoCount(knownPhotoCounts, folderName) === images.length;
+
+  const imagesWithSize = alreadySynced
+    ? images.map(img => ({ ...img, fileSize: 0 }))
+    : await Promise.all(
+        images.map(async (img) => {
+          try {
+            const stat = await fs.stat(img.absolutePath);
+            return { ...img, fileSize: stat.size };
+          } catch {
+            return { ...img, fileSize: 0 };
+          }
+        })
+      );
 
   const groups = [...new Set(imagesWithSize.map(i => i.group).filter(Boolean))];
 
@@ -106,11 +141,31 @@ async function scanAlbumFolder(folderName, folderPath, manifest) {
     photoCount: imagesWithSize.length,
     totalSize: imagesWithSize.reduce((sum, i) => sum + i.fileSize, 0),
     groups,
+    alreadySynced,
   });
   manifest.totalPhotos += imagesWithSize.length;
 }
 
-export async function scanPhotosDirectory(rootDir = config.photosRootDir) {
+// A dated folder that holds dated sub-folders is ambiguous: it may be one album
+// (a trip uploaded as a whole) or just a container of separate albums. What is
+// already in the DB decides: it is a container only when the folder itself was
+// never uploaded but at least one of its sub-folders was.
+async function findUploadedChildAlbums(folderName, folderPath, known) {
+  if (!known || !parseAlbumFolder(folderName) || knownPhotoCount(known, folderName) !== undefined) return null;
+  let entries;
+  try {
+    entries = await fs.readdir(folderPath, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const children = entries.filter(e => e.isDirectory() && parseAlbumFolder(e.name)).map(e => e.name);
+  if (!children.some(name => knownPhotoCount(known, name) !== undefined)) return null;
+  return children.sort((a, b) => b.localeCompare(a));
+}
+
+// options.rootIsAlbum: the caller picked rootDir itself as an album, so dated
+// sub-folders alone do not turn it into a container.
+export async function scanPhotosDirectory(rootDir = config.photosRootDir, options = {}) {
   const manifest = {
     scannedAt: new Date().toISOString(),
     rootDir,
@@ -135,15 +190,24 @@ export async function scanPhotosDirectory(rootDir = config.photosRootDir) {
 
   // If any child folder matches the album pattern, treat rootDir as a container.
   // Otherwise, if rootDir's own name matches, treat rootDir itself as a single album.
-  if (!hasChildAlbumFolders && parseAlbumFolder(rootFolderName)) {
-    await scanAlbumFolder(rootFolderName, rootDir, manifest);
+  // A root that was already uploaded as one album stays one album.
+  const known = options.knownPhotoCounts;
+  const rootIsAlbum = knownPhotoCount(known, rootFolderName) !== undefined
+    || (options.rootIsAlbum && !(await findUploadedChildAlbums(rootFolderName, rootDir, known)));
+  if ((!hasChildAlbumFolders || rootIsAlbum) && parseAlbumFolder(rootFolderName)) {
+    await scanAlbumFolder(rootFolderName, rootDir, manifest, options);
     return manifest;
   }
 
   const sortedChildren = childFolders.sort((a, b) => b.name.localeCompare(a.name));
   for (const folder of sortedChildren) {
     const folderPath = path.join(rootDir, folder.name);
-    await scanAlbumFolder(folder.name, folderPath, manifest);
+    const childAlbums = await findUploadedChildAlbums(folder.name, folderPath, known);
+    if (childAlbums) {
+      for (const name of childAlbums) await scanAlbumFolder(name, path.join(folderPath, name), manifest, options);
+      continue;
+    }
+    await scanAlbumFolder(folder.name, folderPath, manifest, options);
   }
 
   return manifest;
@@ -161,7 +225,7 @@ export function printManifest(manifest) {
     const sizeMB = (album.totalSize / (1024 * 1024)).toFixed(1);
     console.log(`  [${album.folderName}]`);
     console.log(`     Date: ${album.date}  |  Title: ${album.title}`);
-    console.log(`     Photos: ${album.photoCount}  |  Size: ${sizeMB} MB`);
+    console.log(`     Photos: ${album.photoCount}  |  ${album.alreadySynced ? 'already uploaded' : `Size: ${sizeMB} MB`}`);
     if (album.groups.length > 0) console.log(`     Groups: ${album.groups.join(', ')}`);
     const sample = album.photos.slice(0, 3);
     for (const photo of sample) {

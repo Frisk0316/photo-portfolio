@@ -37,6 +37,8 @@ export const config = {
   allowedRoots: csvList('UPLOADER_ALLOWED_ROOTS', process.env.PHOTOS_ROOT_DIR || ''),
   editedFolderNames: csvList('EDITED_FOLDER_NAMES', '調整後 JPG,調整後JPG,Edited JPG,edited'),
   skipFolderNames: csvList('SKIP_FOLDER_NAMES', '原始 JPG,原始JPG,Raw JPG,raw'),
+  // Album folders that must never be uploaded (e.g. albums removed from the site on purpose)
+  skipAlbums: csvList('SKIP_ALBUMS'),
   skipExtensions: csvList('SKIP_EXTENSIONS', '.arw,.nef,.cr2,.cr3,.raf,.orf,.rw2,.dng'),
   thumbnailHeight: int('THUMBNAIL_HEIGHT', 400),
   mediumWidth: int('MEDIUM_WIDTH', 1600),
